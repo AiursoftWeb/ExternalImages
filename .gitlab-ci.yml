@@ -175,6 +175,17 @@ deploy_shepherd_140fixed:
         - .gitlab-ci.yml
         - Shepherd140Fixed/**/*
 
+deploy_swarm_watchdog:
+  extends: .deploy_template
+  variables:
+    IMAGE_NAME: "swarm-watchdog"
+    CONTEXT: "./SwarmWatchDog"
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "master"'
+      changes:
+        - .gitlab-ci.yml
+        - SwarmWatchDog/**/*
+
 s360_npm:
   stage: s360
   before_script:
