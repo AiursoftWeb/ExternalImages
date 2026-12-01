@@ -18,6 +18,50 @@ from models_config import BAKED_MODELS, ensure_baked_model
 
 PRELOAD_ENABLED = os.getenv("WHISPERX_PRELOAD", "false").lower() == "true"
 
+CUDA_ERROR_MARKERS = (
+    "cuda",
+    "cublas",
+    "cudnn",
+    "out of memory",
+    "invalid device",
+    "illegal memory access",
+    "device-side assert",
+    "parallel_for failed",
+)
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _env_int(name: str, default: int, minimum: int = 1) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        return default
+    return max(minimum, value)
+
+
+def is_cuda_error(message: str) -> bool:
+    lowered = (message or "").lower()
+    return any(marker in lowered for marker in CUDA_ERROR_MARKERS)
+
+
+def build_transcribe_options(language: str | None) -> dict:
+    return {
+        "language": language or None,
+        "beam_size": _env_int("WHISPERX_BEAM_SIZE", 1, minimum=1),
+        "best_of": _env_int("WHISPERX_BEST_OF", 1, minimum=1),
+        "vad_filter": _env_bool("WHISPERX_VAD_FILTER", True),
+        "condition_on_previous_text": _env_bool("WHISPERX_CONDITION_ON_PREVIOUS_TEXT", False),
+    }
+
 
 @asynccontextmanager
 async def lifespan(_app):
@@ -52,14 +96,23 @@ class TranscriptionUnavailable(Exception):
     pass
 
 
-def load_model(name: str):
+def load_model(
+    name: str,
+    device: str | None = None,
+    compute_type: str | None = None,
+    cpu_threads: int | None = None,
+):
     """Lazily load a faster-whisper model and cache it. Unknown or unloadable names
     raise so the caller can return a clear error instead of a 500."""
     ensure_baked_model(name)
 
+    target_device = device or os.getenv("WHISPERX_DEVICE", "cuda")
+    target_compute_type = compute_type or os.getenv("WHISPERX_COMPUTE_TYPE", "float16")
+    cache_key = (name, target_device, target_compute_type)
+
     with MODEL_LOCK:
-        if name in MODEL_REGISTRY:
-            return MODEL_REGISTRY[name]
+        if cache_key in MODEL_REGISTRY:
+            return MODEL_REGISTRY[cache_key]
 
         # Clear previous models to release VRAM/RAM before loading a new one
         MODEL_REGISTRY.clear()
@@ -72,17 +125,25 @@ def load_model(name: str):
         except ImportError:
             pass
 
-        try:
-            model = WhisperModel(
-                name,
-                device=os.getenv("WHISPERX_DEVICE", "cuda"),
-                compute_type=os.getenv("WHISPERX_COMPUTE_TYPE", "float16"),
-                download_root=os.getenv("HF_HOME", "/root/.cache/huggingface"),
-                local_files_only=True if os.getenv("HF_HUB_OFFLINE") == "1" else False,
+        model_kwargs = {
+            "device": target_device,
+            "compute_type": target_compute_type,
+            "download_root": os.getenv("HF_HOME", "/root/.cache/huggingface"),
+            "local_files_only": True if os.getenv("HF_HUB_OFFLINE") == "1" else False,
+        }
+        if target_device.lower() == "cpu":
+            resolved_threads = (
+                cpu_threads
+                if cpu_threads is not None
+                else _env_int("WHISPERX_CPU_THREADS", 4, minimum=0)
             )
+            model_kwargs["cpu_threads"] = resolved_threads
+
+        try:
+            model = WhisperModel(name, **model_kwargs)
         except Exception as exc:
             raise ValueError(f"cannot load model '{name}': {exc}") from exc
-        MODEL_REGISTRY[name] = model
+        MODEL_REGISTRY[cache_key] = model
         return model
 
 
@@ -94,7 +155,15 @@ def inference_worker(command_queue, result_queue):
 
         task_id = command["task_id"]
         try:
-            model = load_model(command["model"])
+            if command.get("device") is not None:
+                model = load_model(
+                    command["model"],
+                    device=command["device"],
+                    compute_type=command.get("compute_type"),
+                    cpu_threads=command.get("cpu_threads"),
+                )
+            else:
+                model = load_model(command["model"])
             result_queue.put({
                 "task_id": task_id,
                 "status": "model_loaded",
@@ -110,7 +179,7 @@ def inference_worker(command_queue, result_queue):
                 continue
             segments_iter, info = model.transcribe(
                 command["audio_path"],
-                language=command["language"] or None,
+                **build_transcribe_options(command["language"]),
             )
             segments = [
                 {
@@ -156,9 +225,11 @@ class InferenceProcess:
         self.command_queue = None
         self.result_queue = None
         self.generation = 0
+        self.cancel_epoch = 0
         self.active_task_id = None
         self.active_task_done = None
         self.loaded_model = None
+        self.fallback_model = None
         self.cancelled_task_ids = {}
 
     def preload(self):
@@ -176,6 +247,15 @@ class InferenceProcess:
             "response_format": response_format,
         })
 
+    def _should_fallback_to_cpu(self, command, error_message: str) -> bool:
+        if command.get("operation") == "preload":
+            return False
+        if not _env_bool("WHISPERX_CPU_FALLBACK", True):
+            return False
+        if os.getenv("WHISPERX_DEVICE", "cuda").strip().lower() == "cpu":
+            return False
+        return is_cuda_error(error_message)
+
     def _execute(self, command, wait=False):
         if not self.run_lock.acquire(blocking=wait):
             raise TranscriptionBusy("another transcription is already running")
@@ -183,19 +263,53 @@ class InferenceProcess:
         task_done = None
         command_queue = None
         result_queue = None
-        generation = None
+        cancel_epoch = None
         cancelled = False
+        schedule_restore = False
+        is_preload = command.get("operation") == "preload"
+
         try:
-            task_id, generation, command_queue, result_queue, task_done = self._prepare_task(
-                command.get("task_id"), preload=command.get("operation") == "preload"
+            task_id, cancel_epoch, command_queue, result_queue, task_done = self._prepare_task(
+                command.get("task_id"), preload=is_preload
             )
             command_queue.put({**command, "task_id": task_id})
-            result = self._wait_for_result(task_id, generation, result_queue)
+            try:
+                result = self._wait_for_result(task_id, cancel_epoch, result_queue)
+            except RuntimeError as exc:
+                if self._is_cancelled(cancel_epoch):
+                    raise TranscriptionCancelled("transcription was cancelled") from exc
+                if is_preload:
+                    raise
+
+                error_message = str(exc)
+                worker_dead = self._is_process_dead()
+                cuda_failure = is_cuda_error(error_message)
+                if not worker_dead and not cuda_failure:
+                    raise
+
+                print(f"[WhisperX] Recycling inference process after failure: {error_message}")
+                self._recycle_process()
+                command_queue = None
+                result_queue = None
+
+                if not self._should_fallback_to_cpu(command, error_message):
+                    schedule_restore = PRELOAD_ENABLED
+                    raise
+
+                try:
+                    result = self._run_cpu_fallback(command, task_id, cancel_epoch, error_message)
+                except RuntimeError:
+                    if not self._is_cancelled(cancel_epoch):
+                        schedule_restore = PRELOAD_ENABLED
+                    raise
+
+                if PRELOAD_ENABLED and not self._is_cancelled(cancel_epoch):
+                    self._restore_resident_model_unlocked(cancel_epoch)
         finally:
-            if generation is not None:
+            if cancel_epoch is not None:
                 with self.state_lock:
-                    cancelled = self.generation != generation
-                    if self.generation == generation and self.active_task_id == task_id:
+                    cancelled = self.cancel_epoch != cancel_epoch
+                    if not cancelled and self.active_task_id == task_id:
                         self.active_task_id = None
                         self.active_task_done = None
                 if cancelled:
@@ -203,10 +317,105 @@ class InferenceProcess:
                     self._close_queue(result_queue)
                 task_done.set()
             self.run_lock.release()
+            if schedule_restore and not cancelled:
+                self.schedule_preload_restore()
 
         if cancelled:
             raise TranscriptionCancelled("transcription was cancelled")
         return result
+
+    def _run_cpu_fallback(self, command, task_id, cancel_epoch, original_error: str):
+        cpu_compute_type = os.getenv("WHISPERX_CPU_COMPUTE_TYPE", "int8")
+        cpu_threads = _env_int("WHISPERX_CPU_THREADS", 4, minimum=0)
+        print(
+            f"[WhisperX] Falling back to CPU ({cpu_compute_type}, threads={cpu_threads}) "
+            f"for model {command['model']} after CUDA error: {original_error}"
+        )
+
+        with self.state_lock:
+            if self.cancel_epoch != cancel_epoch or task_id in self.cancelled_task_ids:
+                raise TranscriptionCancelled("transcription was cancelled")
+            self._start_process()
+            self.fallback_model = command["model"]
+            fallback_cmd_queue = self.command_queue
+            fallback_res_queue = self.result_queue
+
+        try:
+            fallback_cmd_queue.put({
+                **command,
+                "task_id": task_id,
+                "device": "cpu",
+                "compute_type": cpu_compute_type,
+                "cpu_threads": cpu_threads,
+            })
+            return self._wait_for_result(task_id, cancel_epoch, fallback_res_queue)
+        finally:
+            if self._is_cancelled(cancel_epoch):
+                self._close_queue(fallback_cmd_queue)
+                self._close_queue(fallback_res_queue)
+            else:
+                self._recycle_process()
+
+    def _restore_resident_model_unlocked(self, cancel_epoch):
+        preload_model = os.getenv("WHISPERX_MODEL", "large-v3")
+        restore_task_id = f"restore-{secrets.token_hex(8)}"
+        print(f"[WhisperX] Restoring resident GPU model '{preload_model}' after CPU fallback...")
+        with self.state_lock:
+            if self.cancel_epoch != cancel_epoch:
+                return
+            self.active_task_id = None
+            self._start_process()
+            restore_cmd_queue = self.command_queue
+            restore_res_queue = self.result_queue
+
+        try:
+            restore_cmd_queue.put({
+                "task_id": restore_task_id,
+                "operation": "preload",
+                "model": preload_model,
+            })
+            self._wait_for_result(restore_task_id, cancel_epoch, restore_res_queue)
+            print(f"[WhisperX] Resident GPU model '{preload_model}' restored.")
+        except Exception as exc:
+            print(f"[WhisperX] Warning: failed to restore resident GPU model '{preload_model}': {exc}")
+            if self._is_cancelled(cancel_epoch):
+                self._close_queue(restore_cmd_queue)
+                self._close_queue(restore_res_queue)
+            else:
+                self._recycle_process()
+
+    def schedule_preload_restore(self):
+        def _restore():
+            try:
+                self.preload()
+            except Exception as exc:
+                print(f"[WhisperX] Background resident model restore failed: {exc}")
+
+        threading.Thread(target=_restore, daemon=True).start()
+
+    def _is_cancelled(self, cancel_epoch) -> bool:
+        with self.state_lock:
+            return self.cancel_epoch != cancel_epoch
+
+    def _is_process_dead(self) -> bool:
+        with self.state_lock:
+            return self.process is None or not self.process.is_alive()
+
+    def _recycle_process(self):
+        with self.state_lock:
+            process = self.process
+            command_queue = self.command_queue
+            result_queue = self.result_queue
+            self.process = None
+            self.command_queue = None
+            self.result_queue = None
+            self.loaded_model = None
+            self.fallback_model = None
+            self.generation += 1
+        if process is not None:
+            self._terminate_process(process)
+        self._close_queue(command_queue)
+        self._close_queue(result_queue)
 
     def cancel(self, task_id):
         task_done = None
@@ -224,7 +433,9 @@ class InferenceProcess:
             self.active_task_id = None
             self.active_task_done = None
             self.loaded_model = None
+            self.fallback_model = None
             self.generation += 1
+            self.cancel_epoch += 1
             self._terminate_process(process)
         if task_done is not None and not task_done.wait(timeout=10):
             raise RuntimeError("timed out waiting for cancelled transcription cleanup")
@@ -241,7 +452,9 @@ class InferenceProcess:
             self.active_task_id = None
             self.active_task_done = None
             self.loaded_model = None
+            self.fallback_model = None
             self.generation += 1
+            self.cancel_epoch += 1
             if process is not None:
                 self._terminate_process(process)
             self._close_queue(command_queue)
@@ -249,9 +462,13 @@ class InferenceProcess:
 
     def loaded_models(self):
         with self.state_lock:
-            if self.process is None or not self.process.is_alive() or self.loaded_model is None:
+            if self.process is None or not self.process.is_alive():
                 return []
-            return [self.loaded_model]
+            if self.loaded_model is not None:
+                return [self.loaded_model]
+            if self.fallback_model is not None:
+                return [self.fallback_model]
+            return []
 
     def _prepare_task(self, task_id=None, preload=False):
         with self.state_lock:
@@ -267,7 +484,7 @@ class InferenceProcess:
                 self._start_process()
             self.active_task_id = task_id
             self.active_task_done = threading.Event()
-            return task_id, self.generation, self.command_queue, self.result_queue, self.active_task_done
+            return task_id, self.cancel_epoch, self.command_queue, self.result_queue, self.active_task_done
 
     def _record_cancelled_task(self, task_id):
         self._prune_cancelled_tasks()
@@ -298,13 +515,13 @@ class InferenceProcess:
         self.generation += 1
         self.loaded_model = None
 
-    def _wait_for_result(self, task_id, generation, result_queue):
+    def _wait_for_result(self, task_id, cancel_epoch, result_queue):
         while True:
             try:
                 result = result_queue.get(timeout=0.2)
             except queue.Empty:
                 with self.state_lock:
-                    if self.generation != generation:
+                    if self.cancel_epoch != cancel_epoch:
                         raise TranscriptionCancelled("transcription was cancelled")
                     if self.process is None or not self.process.is_alive():
                         raise RuntimeError("inference process exited unexpectedly")
@@ -313,7 +530,7 @@ class InferenceProcess:
             if result["task_id"] != task_id:
                 continue
             with self.state_lock:
-                if self.generation != generation:
+                if self.cancel_epoch != cancel_epoch:
                     raise TranscriptionCancelled("transcription was cancelled")
                 if result["status"] == "model_loaded":
                     self.loaded_model = result["model"]
