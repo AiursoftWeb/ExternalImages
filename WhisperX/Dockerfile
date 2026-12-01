@@ -11,6 +11,13 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     WHISPERX_MODEL=large-v3 \
     WHISPERX_DEVICE=cuda \
     WHISPERX_COMPUTE_TYPE=float16 \
+    WHISPERX_BEAM_SIZE=1 \
+    WHISPERX_BEST_OF=1 \
+    WHISPERX_VAD_FILTER=true \
+    WHISPERX_CONDITION_ON_PREVIOUS_TEXT=false \
+    WHISPERX_CPU_FALLBACK=true \
+    WHISPERX_CPU_COMPUTE_TYPE=int8 \
+    WHISPERX_CPU_THREADS=4 \
     CUDA_VISIBLE_DEVICES=0 \
     HF_HOME=/root/.cache/huggingface \
     LD_LIBRARY_PATH=/usr/local/lib/python3.12/dist-packages/nvidia/cublas/lib:/usr/local/lib/python3.12/dist-packages/nvidia/cudnn/lib:$LD_LIBRARY_PATH
@@ -30,6 +37,7 @@ RUN install_dependencies() { \
             "python-multipart==0.0.20" \
             "av==13.1.0" \
             "faster-whisper==1.2.1" \
+            "ctranslate2==4.7.2" \
             "nvidia-cublas-cu12==12.8.4.1" \
             "nvidia-cudnn-cu12==9.10.2.21"; \
     }; \
