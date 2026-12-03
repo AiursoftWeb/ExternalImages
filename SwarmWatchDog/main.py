@@ -506,6 +506,7 @@ class AlertCenter:
             'Content': content[:4000],
             'Level': level,
             'OccurredAtUtc': occurred_at_utc.astimezone(UTC).isoformat().replace('+00:00', 'Z'),
+            'ReferenceUrl': 'https://worknote.aiursoft.com/AlertRunbooks/DockerSwarmServiceHealth.html',
             'Context': context,
             'Metadata': metadata,
         }
