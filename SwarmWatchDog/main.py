@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Monitor Docker Swarm service replicas and container healthchecks and bridge alerts to AlertCenter."""
+"""Monitor Docker Swarm service replicas, rollout update failures, and container healthchecks and bridge alerts to AlertCenter."""
 import argparse
 import datetime as dt
 import errno
@@ -27,6 +27,7 @@ STOP = threading.Event()
 LOG = logging.getLogger(SOURCE)
 HEARTBEAT_FILE = Path('/tmp/swarm-watchdog.ok')
 SEVERITY_RANK = {'sev4': 1, 'sev3': 2, 'sev2': 3, 'sev1': 4, 'sev0': 5}
+FAILED_UPDATE_STATES = ('paused', 'rollback_started', 'rollback_completed', 'rollback_paused')
 
 
 class WatchdogError(RuntimeError):
@@ -67,8 +68,10 @@ def parse_utc(value):
     if not isinstance(value, str) or not value:
         return None
     try:
-        parsed = dt.datetime.fromisoformat(value.replace('Z', '+00:00'))
-        return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+        normalized = re.sub(r'(\.\d{6})\d+', r'\1', value.strip().replace('Z', '+00:00'))
+        parsed = dt.datetime.fromisoformat(normalized)
+        parsed = parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+        return None if parsed.year < 2000 else parsed
     except ValueError:
         return None
 
@@ -194,73 +197,150 @@ def inspect_cluster(docker):
             if unhealthy_containers:
                 reasons.append('container_unhealthy')
 
-            if not reasons:
-                continue
-
-            # Gather concise task & container diagnostics for stdout and AlertCenter.
-            state_counts = {}
-            task_notes = []
-            for t in desired_tasks:
-                st = (t.get('Status') or {}).get('State') or 'unknown'
-                state_counts[st] = state_counts.get(st, 0) + 1
-                if st != 'running' and len(task_notes) < 3:
-                    msg = redact((t.get('Status') or {}).get('Err') or (t.get('Status') or {}).get('Message') or '', limit=140)
-                    cid = ((t.get('Status') or {}).get('ContainerStatus') or {}).get('ContainerID') or ''
-                    c_health = None
-                    if cid:
-                        c_health = extract_health_detail(docker.inspect_container(cid))
-                    note = f'state={st}'
-                    if msg:
-                        note += f' msg="{msg}"'
-                    if c_health:
-                        note += f' health={c_health["status"]}(streak={c_health["failing_streak"]})'
-                        if c_health['last_output']:
-                            note += f' last_check="{c_health["last_output"]}"'
-                    task_notes.append(note)
-
-            # Also check most recent failed/rejected task if desired tasks are pending/empty.
-            if not task_notes and stasks:
-                failed = [t for t in stasks if (t.get('Status') or {}).get('Err')]
-                failed.sort(key=lambda t: (t.get('Status') or {}).get('Timestamp', ''), reverse=True)
-                for t in failed[:2]:
+            if reasons:
+                # Gather concise task & container diagnostics for stdout and AlertCenter.
+                state_counts = {}
+                task_notes = []
+                for t in desired_tasks:
                     st = (t.get('Status') or {}).get('State') or 'unknown'
-                    err = redact((t.get('Status') or {}).get('Err') or '', limit=140)
-                    task_notes.append(f'recent_{st}="{err}"')
+                    state_counts[st] = state_counts.get(st, 0) + 1
+                    if st != 'running' and len(task_notes) < 3:
+                        msg = redact((t.get('Status') or {}).get('Err') or (t.get('Status') or {}).get('Message') or '', limit=140)
+                        cid = ((t.get('Status') or {}).get('ContainerStatus') or {}).get('ContainerID') or ''
+                        c_health = None
+                        if cid:
+                            c_health = extract_health_detail(docker.inspect_container(cid))
+                        note = f'state={st}'
+                        if msg:
+                            note += f' msg="{msg}"'
+                        if c_health:
+                            note += f' health={c_health["status"]}(streak={c_health["failing_streak"]})'
+                            if c_health['last_output']:
+                                note += f' last_check="{c_health["last_output"]}"'
+                        task_notes.append(note)
 
-            detail_parts = []
-            if 'swarm_replicas_deficit' in reasons:
-                states_str = ','.join(f'{k}:{v}' for k, v in sorted(state_counts.items())) or 'none'
-                detail_parts.append(f'replicas={running}/{desired} tasks=[{states_str}]')
-            if 'container_unhealthy' in reasons:
-                for uc in unhealthy_containers[:2]:
-                    h = uc['health']
-                    part = f'container={uc["name"]} status="{uc["status"]}"'
-                    if h:
-                        part += f' streak={h["failing_streak"]}'
-                        if h['last_output']:
-                            part += f' last_check="{h["last_output"]}"'
-                    detail_parts.append(part)
-            if task_notes:
-                detail_parts.append('; '.join(task_notes))
+                # Also check most recent failed/rejected task if desired tasks are pending/empty.
+                if not task_notes and stasks:
+                    failed = [t for t in stasks if (t.get('Status') or {}).get('Err')]
+                    failed.sort(key=lambda t: (t.get('Status') or {}).get('Timestamp', ''), reverse=True)
+                    for t in failed[:2]:
+                        st = (t.get('Status') or {}).get('State') or 'unknown'
+                        err = redact((t.get('Status') or {}).get('Err') or '', limit=140)
+                        task_notes.append(f'recent_{st}="{err}"')
 
-            findings[f'service:{name}'] = {
-                'key': f'service:{name}',
-                'kind': 'service',
-                'name': name,
-                'reasons': reasons,
-                'replicas': f'{running}/{desired}',
-                'detail': ' | '.join(detail_parts),
-                'context': {
+                detail_parts = []
+                if 'swarm_replicas_deficit' in reasons:
+                    states_str = ','.join(f'{k}:{v}' for k, v in sorted(state_counts.items())) or 'none'
+                    detail_parts.append(f'replicas={running}/{desired} tasks=[{states_str}]')
+                if 'container_unhealthy' in reasons:
+                    for uc in unhealthy_containers[:2]:
+                        h = uc['health']
+                        part = f'container={uc["name"]} status="{uc["status"]}"'
+                        if h:
+                            part += f' streak={h["failing_streak"]}'
+                            if h['last_output']:
+                                part += f' last_check="{h["last_output"]}"'
+                        detail_parts.append(part)
+                if task_notes:
+                    detail_parts.append('; '.join(task_notes))
+
+                findings[f'service:{name}'] = {
+                    'key': f'service:{name}',
                     'kind': 'service',
-                    'service': name,
+                    'name': name,
                     'reasons': reasons,
                     'replicas': f'{running}/{desired}',
-                    'running': running,
-                    'desired': desired,
-                    'taskStates': state_counts,
-                    'diagnostics': detail_parts,
-                },
-            }
+                    'detail': ' | '.join(detail_parts),
+                    'context': {
+                        'kind': 'service',
+                        'service': name,
+                        'reasons': reasons,
+                        'replicas': f'{running}/{desired}',
+                        'running': running,
+                        'desired': desired,
+                        'taskStates': state_counts,
+                        'diagnostics': detail_parts,
+                    },
+                }
+
+            update_status = service.get('UpdateStatus')
+            if isinstance(update_status, dict):
+                update_state = (update_status.get('State') or '').strip()
+                if update_state in FAILED_UPDATE_STATES:
+                    started_at_raw = (update_status.get('StartedAt') or '').strip()
+                    completed_at_raw = (update_status.get('CompletedAt') or '').strip()
+                    started_utc = parse_utc(started_at_raw)
+                    completed_utc = parse_utc(completed_at_raw)
+                    occurred_utc = completed_utc or started_utc
+                    update_msg = redact(update_status.get('Message') or '', limit=180)
+                    spec_image = redact(
+                        (((spec.get('TaskTemplate') or {}).get('ContainerSpec') or {}).get('Image')) or '',
+                        limit=160,
+                    )
+                    prev_image = redact(
+                        ((((service.get('PreviousSpec') or {}).get('TaskTemplate') or {}).get('ContainerSpec') or {}).get('Image')) or '',
+                        limit=160,
+                    )
+
+                    failed_tasks = []
+                    for t in stasks:
+                        tstatus = t.get('Status') or {}
+                        tstate = tstatus.get('State') or 'unknown'
+                        terr = tstatus.get('Err') or ''
+                        exit_code = (tstatus.get('ContainerStatus') or {}).get('ExitCode')
+                        if terr or tstate in ('failed', 'rejected') or (isinstance(exit_code, int) and exit_code != 0):
+                            failed_tasks.append(t)
+                    failed_tasks.sort(key=lambda t: (t.get('Status') or {}).get('Timestamp', ''), reverse=True)
+
+                    fail_notes = []
+                    for t in failed_tasks[:2]:
+                        tstatus = t.get('Status') or {}
+                        tstate = tstatus.get('State') or 'unknown'
+                        terr = redact(tstatus.get('Err') or tstatus.get('Message') or '', limit=140)
+                        exit_code = (tstatus.get('ContainerStatus') or {}).get('ExitCode')
+                        note = f'recent_{tstate}'
+                        if isinstance(exit_code, int) and exit_code != 0:
+                            note += f'(exit={exit_code})'
+                        if terr:
+                            note += f'="{terr}"'
+                        fail_notes.append(note)
+
+                    update_parts = [f'update_state={update_state}', f'replicas={running}/{desired}']
+                    if update_msg:
+                        update_parts.append(f'msg="{update_msg}"')
+                    if started_utc is not None:
+                        update_parts.append(f'started_at={redact(started_at_raw, limit=40)}')
+                    if completed_utc is not None:
+                        update_parts.append(f'completed_at={redact(completed_at_raw, limit=40)}')
+                    if spec_image:
+                        update_parts.append(f'image="{spec_image}"')
+                    if fail_notes:
+                        update_parts.append('; '.join(fail_notes))
+
+                    findings[f'service-update:{name}'] = {
+                        'key': f'service-update:{name}',
+                        'kind': 'service_update',
+                        'name': name,
+                        'reasons': ['swarm_update_failed'],
+                        'replicas': f'{running}/{desired}',
+                        'occurred_at_utc': occurred_utc,
+                        'detail': ' | '.join(update_parts),
+                        'context': {
+                            'kind': 'service_update',
+                            'service': name,
+                            'reasons': ['swarm_update_failed'],
+                            'replicas': f'{running}/{desired}',
+                            'running': running,
+                            'desired': desired,
+                            'updateState': update_state,
+                            'updateMessage': update_msg,
+                            'updateStartedAt': started_at_raw if started_utc is not None else '',
+                            'updateCompletedAt': completed_at_raw if completed_utc is not None else '',
+                            'image': spec_image,
+                            'previousImage': prev_image,
+                            'diagnostics': update_parts,
+                        },
+                    }
 
     for c in standalone_containers:
         if '(unhealthy)' not in (c.get('Status') or '').lower():
@@ -473,7 +553,11 @@ class AlertCenter:
 def build_incident_copy(node_name, finding, unhealthy_seconds):
     reasons = finding['reasons']
     name = finding['name']
-    if reasons == ['swarm_replicas_deficit']:
+    if reasons == ['swarm_update_failed']:
+        update_state = (finding.get('context') or {}).get('updateState') or 'failed'
+        title = f'[{node_name}] Swarm service {name} update failed ({update_state})'
+        reason_label = f'Swarm service rollout update failed or rolled back (`swarm_update_failed`, state=`{update_state}`)'
+    elif reasons == ['swarm_replicas_deficit']:
         title = f'[{node_name}] Swarm service {name} replicas deficit ({finding["replicas"]})'
         reason_label = 'Swarm service replicas below desired count (`swarm_replicas_deficit`)'
     elif reasons == ['container_unhealthy']:
@@ -493,7 +577,11 @@ def build_incident_copy(node_name, finding, unhealthy_seconds):
         '',
         '### Suggested Checks',
     ]
-    if finding['kind'] == 'service':
+    if finding['kind'] == 'service_update':
+        lines.append(f'- `docker service inspect --pretty {name}`')
+        lines.append(f'- `docker service ps --no-trunc {name}`')
+        lines.append(f'- `docker service logs --tail 100 {name}`')
+    elif finding['kind'] == 'service':
         lines.append(f'- `docker service ps --no-trunc {name}`')
         lines.append(f'- `docker service logs --tail 100 {name}`')
     else:
@@ -516,6 +604,7 @@ class Watchdog:
     def __init__(self, docker, alertcenter, node_name,
                  idle_interval=900, active_interval=60,
                  sev4_after=120, sev3_after=900, sev2_after=2100,
+                 update_fail_sev3_after=600, update_fail_sev2_after=1500,
                  mitigate_after=180, idle_return=900):
         self.docker = docker
         self.alertcenter = alertcenter
@@ -525,6 +614,8 @@ class Watchdog:
         self.sev4_after = sev4_after
         self.sev3_after = sev3_after
         self.sev2_after = sev2_after
+        self.update_fail_sev3_after = update_fail_sev3_after
+        self.update_fail_sev2_after = update_fail_sev2_after
         self.mitigate_after = mitigate_after
         self.idle_return = idle_return
         self.grace = min(5.0, active_interval * 0.1)
@@ -565,7 +656,19 @@ class Watchdog:
         else:
             LOG.info('Startup reconcile complete for node=%s: 0 open incidents', self.node_name)
 
-    def _desired_severity(self, elapsed):
+    @staticmethod
+    def _is_update_failure(key, finding=None):
+        if finding is not None and 'swarm_update_failed' in finding.get('reasons', ()):
+            return True
+        return key.startswith('service-update:')
+
+    def _desired_severity(self, elapsed, is_update_failure=False):
+        if is_update_failure:
+            if elapsed + self.grace >= self.update_fail_sev2_after:
+                return 'sev2'
+            if elapsed + self.grace >= self.update_fail_sev3_after:
+                return 'sev3'
+            return None
         if elapsed + self.grace >= self.sev2_after:
             return 'sev2'
         if elapsed + self.grace >= self.sev3_after:
@@ -584,9 +687,21 @@ class Watchdog:
 
         # 1. Process currently abnormal targets.
         for key, finding in sorted(findings.items()):
+            is_update_fail = self._is_update_failure(key, finding)
             state = self.states.get(key)
             if state is None:
-                state = TargetState(unhealthy_since=now_mono, first_seen_utc=now_utc, last_finding=finding)
+                occurred_utc = finding.get('occurred_at_utc')
+                if isinstance(occurred_utc, dt.datetime):
+                    initial_elapsed = max(0.0, (now_utc - occurred_utc).total_seconds())
+                    first_seen_utc = occurred_utc if occurred_utc <= now_utc else now_utc
+                else:
+                    initial_elapsed = 0.0
+                    first_seen_utc = now_utc
+                state = TargetState(
+                    unhealthy_since=now_mono - initial_elapsed,
+                    first_seen_utc=first_seen_utc,
+                    last_finding=finding,
+                )
                 self.states[key] = state
             else:
                 state.last_finding = finding
@@ -596,7 +711,7 @@ class Watchdog:
                     state.healthy_since = None
 
             elapsed = now_mono - state.unhealthy_since
-            desired = self._desired_severity(elapsed)
+            desired = self._desired_severity(elapsed, is_update_failure=is_update_fail)
             reasons_str = ','.join(finding['reasons'])
 
             if desired and self.alertcenter is not None:
@@ -641,7 +756,12 @@ class Watchdog:
                 except WatchdogError as exc:
                     LOG.error('AlertCenter action failed for target=%s (%s); will retry next cycle', key, exc)
 
-            inc_desc = f'{state.level}({state.incident_id})' if state.incident_id else f'pending_sev4({format_duration(elapsed)}/{format_duration(self.sev4_after)})'
+            if state.incident_id:
+                inc_desc = f'{state.level}({state.incident_id})'
+            elif is_update_fail:
+                inc_desc = f'pending_sev3({format_duration(elapsed)}/{format_duration(self.update_fail_sev3_after)})'
+            else:
+                inc_desc = f'pending_sev4({format_duration(elapsed)}/{format_duration(self.sev4_after)})'
             LOG.warning('ABNORMAL target=%s reasons=%s unhealthy_for=%s incident=%s detail="%s"',
                         key, reasons_str, format_duration(elapsed), inc_desc, finding['detail'])
 
@@ -651,8 +771,11 @@ class Watchdog:
                 continue
             state = self.states[key]
             if state.incident_id is None:
-                LOG.info('TRANSIENT RECOVERED target=%s recovered after %s (below %s sev4 threshold; no alert opened)',
-                         key, format_duration(now_mono - state.unhealthy_since), format_duration(self.sev4_after))
+                is_update_fail = self._is_update_failure(key, state.last_finding)
+                threshold_label = 'sev3' if is_update_fail else 'sev4'
+                threshold_secs = self.update_fail_sev3_after if is_update_fail else self.sev4_after
+                LOG.info('TRANSIENT RECOVERED target=%s recovered after %s (below %s %s threshold; no alert opened)',
+                         key, format_duration(now_mono - state.unhealthy_since), format_duration(threshold_secs), threshold_label)
                 del self.states[key]
                 continue
 
@@ -753,6 +876,8 @@ def main():
     sev4_after = setting_int('SEV4_AFTER_SECONDS', 120, 0, 86400)
     sev3_after = setting_int('SEV3_AFTER_SECONDS', 900, sev4_after, 86400)
     sev2_after = setting_int('SEV2_AFTER_SECONDS', 2100, sev3_after, 86400)
+    update_fail_sev3_after = setting_int('UPDATE_FAIL_SEV3_AFTER_SECONDS', 600, 0, 86400)
+    update_fail_sev2_after = setting_int('UPDATE_FAIL_SEV2_AFTER_SECONDS', 1500, update_fail_sev3_after, 86400)
     mitigate_after = setting_int('MITIGATE_AFTER_SECONDS', 180, 0, 86400)
     idle_return = setting_int('IDLE_RETURN_SECONDS', 900, 0, 86400)
 
@@ -777,14 +902,18 @@ def main():
         sev4_after=sev4_after,
         sev3_after=sev3_after,
         sev2_after=sev2_after,
+        update_fail_sev3_after=update_fail_sev3_after,
+        update_fail_sev2_after=update_fail_sev2_after,
         mitigate_after=mitigate_after,
         idle_return=idle_return,
     )
 
     LOG.info(
-        'SwarmWatchDog starting: node=%s socket=%s idle=%ss active=%ss sev4=%ss sev3=%ss sev2=%ss mitigate=%ss idle_return=%ss',
+        'SwarmWatchDog starting: node=%s socket=%s idle=%ss active=%ss sev4=%ss sev3=%ss sev2=%ss '
+        'update_fail_sev3=%ss update_fail_sev2=%ss mitigate=%ss idle_return=%ss',
         node_name, docker_socket, idle_interval, active_interval,
-        sev4_after, sev3_after, sev2_after, mitigate_after, idle_return,
+        sev4_after, sev3_after, sev2_after,
+        update_fail_sev3_after, update_fail_sev2_after, mitigate_after, idle_return,
     )
     watchdog.reconcile_on_startup()
 
