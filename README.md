@@ -39,7 +39,7 @@ The release jobs in [`.gitlab-ci.yml`](.gitlab-ci.yml) define these image names 
 | [`cloudflare_analytics_collector`](CloudflareAnalyticsCollector/Dockerfile) | amd64, arm64 | Cloudflare analytics collection into ClickHouse. |
 | [`clickhouse_app_log_error_monitor`](ClickHouseAppLogErrorMonitor/Dockerfile) | amd64, arm64 | ClickHouse application-error monitoring and alert delivery. |
 | [`shepherd-140fixed`](Shepherd140Fixed/Dockerfile) | amd64, arm64 | Shepherd image with the tracked #140 patch applied. |
-| [`swarm-watchdog`](SwarmWatchDog/Dockerfile) | amd64, arm64 | Stateless Docker Swarm replica and container health watchdog bridging anomalies to AlertCenter. |
+| [`swarm-watchdog`](SwarmWatchDog/Dockerfile) | amd64, arm64 | Stateless Docker Swarm replica, rollout update failure, and container health watchdog bridging anomalies to AlertCenter. |
 
 ### Run an image
 
