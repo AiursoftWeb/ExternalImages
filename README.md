@@ -40,6 +40,7 @@ The release jobs in [`.gitlab-ci.yml`](.gitlab-ci.yml) define these image names 
 | [`clickhouse_app_log_error_monitor`](ClickHouseAppLogErrorMonitor/Dockerfile) | amd64, arm64 | ClickHouse application-error monitoring and alert delivery. |
 | [`shepherd-140fixed`](Shepherd140Fixed/Dockerfile) | amd64, arm64 | Shepherd image with the tracked #140 patch applied. |
 | [`swarm-watchdog`](SwarmWatchDog/Dockerfile) | amd64, arm64 | Stateless Docker Swarm replica, rollout update failure, and container health watchdog bridging anomalies to AlertCenter. |
+| [`pysyncer`](PySyncer/Dockerfile) | amd64, arm64 | Caddy JSON access-log tailer streaming HTTP requests into ClickHouse. |
 
 ### Run an image
 
@@ -85,6 +86,7 @@ Other image-specific inputs are separate contracts:
 | `clickhouse_app_log_error_monitor` | ClickHouse access, alert delivery and writable state directory; see [monitor configuration](ClickHouseAppLogErrorMonitor/README.md). |
 | `shepherd-140fixed` | Inherits Shepherd's configuration; the [component guide](Shepherd140Fixed/README.md) explains the patch and required Docker/Swarm access. |
 | `swarm-watchdog` | Read-only `/var/run/docker.sock` mount, `NODE_NAME`, `ALERTCENTER_URL` and `ALERTCENTER_API_KEY`; see [SwarmWatchDog](SwarmWatchDog/README.md). |
+| `pysyncer` | Read-only Caddy log mount (`LOG_FILE`), `CLICKHOUSE_URL`, `CLICKHOUSE_USER`, `CLICKHOUSE_PASSWORD` and batching intervals; see [PySyncer](PySyncer/README.md). |
 
 WhisperX build arguments are `SINGLE_MODEL=true` and `USE_PYPI_MIRROR=false` by Dockerfile default; its release job explicitly sets both to `true`. Model downloads happen during the build, while the resulting image sets the Hugging Face/Transformers offline flags. Build-time network access and runtime offline inference are distinct requirements.
 
@@ -121,6 +123,7 @@ Image publication and deployment to a running Box are separate steps. Do not cha
 - [ClickHouseAppLogErrorMonitor](ClickHouseAppLogErrorMonitor/README.md)
 - [CloudflareAnalyticsCollector](CloudflareAnalyticsCollector/README.md)
 - [FolderAgent](FolderAgent/README.md)
+- [PySyncer](PySyncer/README.md)
 - [Shepherd140Fixed](Shepherd140Fixed/README.md)
 - [SwarmWatchDog](SwarmWatchDog/README.md)
 - [WhisperX](WhisperX/README.md)
