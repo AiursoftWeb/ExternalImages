@@ -186,6 +186,17 @@ deploy_swarm_watchdog:
         - .gitlab-ci.yml
         - SwarmWatchDog/**/*
 
+deploy_pysyncer:
+  extends: .deploy_template
+  variables:
+    IMAGE_NAME: "pysyncer"
+    CONTEXT: "./PySyncer"
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "master"'
+      changes:
+        - .gitlab-ci.yml
+        - PySyncer/**/*
+
 s360_npm:
   stage: s360
   before_script:
