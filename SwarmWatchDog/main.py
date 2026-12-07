@@ -273,14 +273,31 @@ def inspect_cluster(docker):
                     completed_utc = parse_utc(completed_at_raw)
                     occurred_utc = completed_utc or started_utc
                     update_msg = redact(update_status.get('Message') or '', limit=180)
-                    spec_image = redact(
-                        (((spec.get('TaskTemplate') or {}).get('ContainerSpec') or {}).get('Image')) or '',
-                        limit=160,
-                    )
+                    task_template = spec.get('TaskTemplate') or {}
+                    spec_image_raw = ((task_template.get('ContainerSpec') or {}).get('Image')) or ''
+                    spec_force_update = int(task_template.get('ForceUpdate') or 0)
+                    spec_image = redact(spec_image_raw, limit=160)
                     prev_image = redact(
                         ((((service.get('PreviousSpec') or {}).get('TaskTemplate') or {}).get('ContainerSpec') or {}).get('Image')) or '',
                         limit=160,
                     )
+                    running_desired_tasks = [
+                        t for t in desired_tasks
+                        if (t.get('Status') or {}).get('State') == 'running'
+                    ]
+                    target_image_matched = bool(spec_image_raw) and bool(running_desired_tasks) and all(
+                        (((t.get('Spec') or {}).get('ContainerSpec') or {}).get('Image') or '') == spec_image_raw
+                        and int((t.get('Spec') or {}).get('ForceUpdate') or 0) == spec_force_update
+                        for t in running_desired_tasks
+                    )
+                    is_lingering_paused = (
+                        update_state == 'paused'
+                        and desired > 0
+                        and running == desired
+                        and not unhealthy_containers
+                        and target_image_matched
+                    )
+                    update_reason = 'swarm_update_paused_lingering' if is_lingering_paused else 'swarm_update_failed'
 
                     failed_tasks = []
                     for t in stasks:
@@ -306,6 +323,9 @@ def inspect_cluster(docker):
                         fail_notes.append(note)
 
                     update_parts = [f'update_state={update_state}', f'replicas={running}/{desired}']
+                    if is_lingering_paused:
+                        update_parts.append('lingering_paused=true')
+                        update_parts.append('target_image_matched=true')
                     if update_msg:
                         update_parts.append(f'msg="{update_msg}"')
                     if started_utc is not None:
@@ -321,18 +341,20 @@ def inspect_cluster(docker):
                         'key': f'service-update:{name}',
                         'kind': 'service_update',
                         'name': name,
-                        'reasons': ['swarm_update_failed'],
+                        'reasons': [update_reason],
                         'replicas': f'{running}/{desired}',
                         'occurred_at_utc': occurred_utc,
                         'detail': ' | '.join(update_parts),
                         'context': {
                             'kind': 'service_update',
                             'service': name,
-                            'reasons': ['swarm_update_failed'],
+                            'reasons': [update_reason],
                             'replicas': f'{running}/{desired}',
                             'running': running,
                             'desired': desired,
                             'updateState': update_state,
+                            'lingeringPaused': is_lingering_paused,
+                            'targetImageMatched': target_image_matched,
                             'updateMessage': update_msg,
                             'updateStartedAt': started_at_raw if started_utc is not None else '',
                             'updateCompletedAt': completed_at_raw if completed_utc is not None else '',
@@ -554,7 +576,13 @@ class AlertCenter:
 def build_incident_copy(node_name, finding, unhealthy_seconds):
     reasons = finding['reasons']
     name = finding['name']
-    if reasons == ['swarm_update_failed']:
+    if reasons == ['swarm_update_paused_lingering']:
+        title = f'[{node_name}] Swarm service {name} lingering paused update state'
+        reason_label = (
+            'Swarm service has lingering `UpdateStatus=paused` while all running replicas are healthy on the target image '
+            '(`swarm_update_paused_lingering`, state=`paused`; capped at `sev4`)'
+        )
+    elif reasons == ['swarm_update_failed']:
         update_state = (finding.get('context') or {}).get('updateState') or 'failed'
         title = f'[{node_name}] Swarm service {name} update failed ({update_state})'
         reason_label = f'Swarm service rollout update failed or rolled back (`swarm_update_failed`, state=`{update_state}`)'
@@ -581,7 +609,10 @@ def build_incident_copy(node_name, finding, unhealthy_seconds):
     if finding['kind'] == 'service_update':
         lines.append(f'- `docker service inspect --pretty {name}`')
         lines.append(f'- `docker service ps --no-trunc {name}`')
-        lines.append(f'- `docker service logs --tail 100 {name}`')
+        if reasons == ['swarm_update_paused_lingering']:
+            lines.append(f'- Clear lingering `paused` state via DMS `dms machine swarm service rolling-restart --service {name}` (or `docker service update --force {name}`)')
+        else:
+            lines.append(f'- `docker service logs --tail 100 {name}`')
     elif finding['kind'] == 'service':
         lines.append(f'- `docker service ps --no-trunc {name}`')
         lines.append(f'- `docker service logs --tail 100 {name}`')
@@ -606,6 +637,7 @@ class Watchdog:
                  idle_interval=900, active_interval=60,
                  sev4_after=120, sev3_after=900, sev2_after=2100,
                  update_fail_sev3_after=600, update_fail_sev2_after=1500,
+                 update_paused_sev4_after=600,
                  mitigate_after=180, idle_return=900):
         self.docker = docker
         self.alertcenter = alertcenter
@@ -617,6 +649,7 @@ class Watchdog:
         self.sev2_after = sev2_after
         self.update_fail_sev3_after = update_fail_sev3_after
         self.update_fail_sev2_after = update_fail_sev2_after
+        self.update_paused_sev4_after = update_paused_sev4_after
         self.mitigate_after = mitigate_after
         self.idle_return = idle_return
         self.grace = min(5.0, active_interval * 0.1)
@@ -658,13 +691,20 @@ class Watchdog:
             LOG.info('Startup reconcile complete for node=%s: 0 open incidents', self.node_name)
 
     @staticmethod
-    def _is_update_failure(key, finding=None):
-        if finding is not None and 'swarm_update_failed' in finding.get('reasons', ()):
-            return True
-        return key.startswith('service-update:')
+    def _finding_escalation_mode(key, finding=None):
+        reasons = finding.get('reasons', ()) if finding is not None else ()
+        if 'swarm_update_paused_lingering' in reasons:
+            return 'lingering_paused'
+        if 'swarm_update_failed' in reasons or key.startswith('service-update:'):
+            return 'update_failed'
+        return 'default'
 
-    def _desired_severity(self, elapsed, is_update_failure=False):
-        if is_update_failure:
+    def _desired_severity(self, elapsed, escalation_mode='default'):
+        if escalation_mode == 'lingering_paused':
+            if elapsed + self.grace >= self.update_paused_sev4_after:
+                return 'sev4'
+            return None
+        if escalation_mode == 'update_failed':
             if elapsed + self.grace >= self.update_fail_sev2_after:
                 return 'sev2'
             if elapsed + self.grace >= self.update_fail_sev3_after:
@@ -688,7 +728,7 @@ class Watchdog:
 
         # 1. Process currently abnormal targets.
         for key, finding in sorted(findings.items()):
-            is_update_fail = self._is_update_failure(key, finding)
+            escalation_mode = self._finding_escalation_mode(key, finding)
             state = self.states.get(key)
             if state is None:
                 occurred_utc = finding.get('occurred_at_utc')
@@ -712,7 +752,7 @@ class Watchdog:
                     state.healthy_since = None
 
             elapsed = now_mono - state.unhealthy_since
-            desired = self._desired_severity(elapsed, is_update_failure=is_update_fail)
+            desired = self._desired_severity(elapsed, escalation_mode=escalation_mode)
             reasons_str = ','.join(finding['reasons'])
 
             if desired and self.alertcenter is not None:
@@ -759,7 +799,9 @@ class Watchdog:
 
             if state.incident_id:
                 inc_desc = f'{state.level}({state.incident_id})'
-            elif is_update_fail:
+            elif escalation_mode == 'lingering_paused':
+                inc_desc = f'pending_sev4({format_duration(elapsed)}/{format_duration(self.update_paused_sev4_after)})'
+            elif escalation_mode == 'update_failed':
                 inc_desc = f'pending_sev3({format_duration(elapsed)}/{format_duration(self.update_fail_sev3_after)})'
             else:
                 inc_desc = f'pending_sev4({format_duration(elapsed)}/{format_duration(self.sev4_after)})'
@@ -772,9 +814,16 @@ class Watchdog:
                 continue
             state = self.states[key]
             if state.incident_id is None:
-                is_update_fail = self._is_update_failure(key, state.last_finding)
-                threshold_label = 'sev3' if is_update_fail else 'sev4'
-                threshold_secs = self.update_fail_sev3_after if is_update_fail else self.sev4_after
+                escalation_mode = self._finding_escalation_mode(key, state.last_finding)
+                if escalation_mode == 'lingering_paused':
+                    threshold_label = 'sev4'
+                    threshold_secs = self.update_paused_sev4_after
+                elif escalation_mode == 'update_failed':
+                    threshold_label = 'sev3'
+                    threshold_secs = self.update_fail_sev3_after
+                else:
+                    threshold_label = 'sev4'
+                    threshold_secs = self.sev4_after
                 LOG.info('TRANSIENT RECOVERED target=%s recovered after %s (below %s %s threshold; no alert opened)',
                          key, format_duration(now_mono - state.unhealthy_since), format_duration(threshold_secs), threshold_label)
                 del self.states[key]
@@ -879,6 +928,7 @@ def main():
     sev2_after = setting_int('SEV2_AFTER_SECONDS', 2100, sev3_after, 86400)
     update_fail_sev3_after = setting_int('UPDATE_FAIL_SEV3_AFTER_SECONDS', 600, 0, 86400)
     update_fail_sev2_after = setting_int('UPDATE_FAIL_SEV2_AFTER_SECONDS', 1500, update_fail_sev3_after, 86400)
+    update_paused_sev4_after = setting_int('UPDATE_PAUSED_SEV4_AFTER_SECONDS', 600, 0, 86400)
     mitigate_after = setting_int('MITIGATE_AFTER_SECONDS', 180, 0, 86400)
     idle_return = setting_int('IDLE_RETURN_SECONDS', 900, 0, 86400)
 
@@ -905,16 +955,17 @@ def main():
         sev2_after=sev2_after,
         update_fail_sev3_after=update_fail_sev3_after,
         update_fail_sev2_after=update_fail_sev2_after,
+        update_paused_sev4_after=update_paused_sev4_after,
         mitigate_after=mitigate_after,
         idle_return=idle_return,
     )
 
     LOG.info(
         'SwarmWatchDog starting: node=%s socket=%s idle=%ss active=%ss sev4=%ss sev3=%ss sev2=%ss '
-        'update_fail_sev3=%ss update_fail_sev2=%ss mitigate=%ss idle_return=%ss',
+        'update_fail_sev3=%ss update_fail_sev2=%ss update_paused_sev4=%ss mitigate=%ss idle_return=%ss',
         node_name, docker_socket, idle_interval, active_interval,
         sev4_after, sev3_after, sev2_after,
-        update_fail_sev3_after, update_fail_sev2_after, mitigate_after, idle_return,
+        update_fail_sev3_after, update_fail_sev2_after, update_paused_sev4_after, mitigate_after, idle_return,
     )
     watchdog.reconcile_on_startup()
 
