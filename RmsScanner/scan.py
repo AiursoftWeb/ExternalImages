@@ -14,6 +14,22 @@ import time
 from PIL import Image
 import job_logging as events
 
+UNPROCESSABLE_ERROR_CODES = frozenset({"manual_corners_required"})
+
+
+class ProcessingError(RuntimeError):
+    """Structured pipeline failure preserving stage error code and user-safe detail."""
+
+    def __init__(self, message, *, error_code=None, detail=None, stage=None):
+        super().__init__(message)
+        self.error_code = error_code
+        self.detail = detail or message
+        self.stage = stage
+
+    @property
+    def is_unprocessable_input(self):
+        return self.error_code in UNPROCESSABLE_ERROR_CODES
+
 
 def validate_cli_options(args):
     """Keep legacy CLI ranges separate from the stricter HTTP Options model."""
@@ -72,8 +88,20 @@ def _process(path, outdir, args, started):
         if code == 130:
             raise events.JobCancelled("Pipeline interrupted")
         if code or report["status"] != "ok":
-            errors = [item.get("error", "Pipeline interrupted") for item in report["images"] if item["status"] != "ok"]
-            raise RuntimeError("Fixed pipeline failed: " + "; ".join(errors))
+            failed_items = [item for item in report["images"] if item["status"] != "ok"]
+            errors = [item.get("error", "Pipeline interrupted") for item in failed_items]
+            message = "Fixed pipeline failed: " + "; ".join(errors)
+            first = failed_items[0] if len(failed_items) == 1 else None
+            error_code = first.get("error_code") if first else None
+            if isinstance(error_code, str) and error_code:
+                detail = first.get("error_detail") or first.get("error") or message
+                raise ProcessingError(
+                    message,
+                    error_code=error_code,
+                    detail=detail,
+                    stage=first.get("error_stage"),
+                )
+            raise RuntimeError(message)
         item = report["images"][0]
         destination = outdir / (path.stem + ".png")
         # Do not expose paths to ephemeral intermediate images as persistent artifacts.

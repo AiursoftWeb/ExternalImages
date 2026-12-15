@@ -112,6 +112,79 @@ def test_failure_never_falls_back_and_cleans(work):
     assert list((work / "result").iterdir()) == []
 
 
+def test_structured_chart_error_code_preserved_across_pipeline_and_scan(work):
+    source = work / "input.png"
+    Image.new("RGB", (128, 128), "white").save(source)
+
+    def weak_chart_runner(command, cwd, out, err):
+        stage = {"image-preprocess": "preprocess", "moire-remove": "demoire", "chart-enhance": "chart-enhance"}[cwd.name]
+        offset = 1 if stage == "preprocess" else 2
+        current = Path(command[command.index(str(cwd)) + 1 + offset])
+        destination = Path(command[command.index("--output") + 1])
+        if stage == "chart-enhance":
+            out.write_text(
+                json.dumps(
+                    {
+                        "protocol_version": 1,
+                        "stage": "chart-enhance",
+                        "status": "error",
+                        "input": str(current.resolve()),
+                        "error": "Needs manual corners: weak chart evidence; diagnostic: /tmp/ephemeral/diagnostic.json",
+                        "error_code": "manual_corners_required",
+                        "error_detail": "Needs manual corners: weak chart evidence",
+                    }
+                )
+            )
+            err.write_text("source.png: Needs manual corners: weak chart evidence\n")
+            return 1
+        output = destination / "output.png"
+        Image.open(current).save(output)
+        out.write_text(json.dumps(dict(protocol_version=1, stage=stage, status="ok", input=str(current.resolve()), output=str(output))))
+        err.write_text("")
+        return 0
+
+    original_execute = pipeline.execute
+    with patch("scan.pipeline.execute", side_effect=lambda *a, **kw: original_execute(*a, runner=weak_chart_runner, **kw)):
+        with pytest.raises(scan.ProcessingError) as exc_info:
+            scan.process(source, work / "result", SimpleNamespace())
+    assert exc_info.value.error_code == "manual_corners_required"
+    assert exc_info.value.detail == "Needs manual corners: weak chart evidence"
+    assert exc_info.value.stage == "chart-enhance"
+    assert exc_info.value.is_unprocessable_input is True
+    assert list((work / "result").iterdir()) == []
+
+    def crash_runner(command, cwd, out, err):
+        stage = {"image-preprocess": "preprocess", "moire-remove": "demoire", "chart-enhance": "chart-enhance"}[cwd.name]
+        offset = 1 if stage == "preprocess" else 2
+        current = Path(command[command.index(str(cwd)) + 1 + offset])
+        destination = Path(command[command.index("--output") + 1])
+        if stage == "chart-enhance":
+            out.write_text(
+                json.dumps(
+                    {
+                        "protocol_version": 1,
+                        "stage": "chart-enhance",
+                        "status": "error",
+                        "input": str(current.resolve()),
+                        "error": "disk full",
+                    }
+                )
+            )
+            err.write_text("disk full\n")
+            return 1
+        output = destination / "output.png"
+        Image.open(current).save(output)
+        out.write_text(json.dumps(dict(protocol_version=1, stage=stage, status="ok", input=str(current.resolve()), output=str(output))))
+        err.write_text("")
+        return 0
+
+    with patch("scan.pipeline.execute", side_effect=lambda *a, **kw: original_execute(*a, runner=crash_runner, **kw)):
+        with pytest.raises(RuntimeError) as crash_info:
+            scan.process(source, work / "result", SimpleNamespace())
+    assert not isinstance(crash_info.value, scan.ProcessingError)
+    assert list((work / "result").iterdir()) == []
+
+
 def test_subprocess_failure_is_waited_and_logs_persist(work):
     code = pipeline.run_process([os.sys.executable, "-c", "import sys; print('failure', file=sys.stderr); sys.exit(7)"], work, work / "out", work / "err")
     assert code == 7

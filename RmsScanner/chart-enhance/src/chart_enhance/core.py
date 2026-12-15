@@ -19,7 +19,10 @@ Image.MAX_IMAGE_PIXELS = MAX_PIXELS
 
 
 class ChartError(ValueError):
-    pass
+    def __init__(self, message, *, error_code=None, detail=None):
+        super().__init__(message)
+        self.error_code = error_code
+        self.detail = detail if detail is not None else message
 
 
 def load_image(path):
@@ -605,7 +608,11 @@ def process(path, output, corners=None, whitening=True, sharpen_strength=0.3):
     if q is None:
         Image.fromarray(overlay(rgb, evidence)).save(job / "detection.png")
         (job / "diagnostic.json").write_text(json.dumps(evidence, indent=2))
-        raise ChartError(f"{evidence['reason']}; diagnostic: {job / 'diagnostic.json'}")
+        raise ChartError(
+            f"{evidence['reason']}; diagnostic: {job / 'diagnostic.json'}",
+            error_code="manual_corners_required",
+            detail=evidence["reason"],
+        )
     q = validate_quad(q, rgb.shape)
     H, inverse, crop, size = geometry(q)
     rectified = cv2.warpPerspective(

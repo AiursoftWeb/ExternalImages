@@ -6,7 +6,7 @@ import cv2
 import sys
 from pathlib import Path
 
-from .core import process
+from .core import ChartError, process
 
 
 def parse_corners(value):
@@ -64,6 +64,19 @@ def main():
                 not args.no_whiten,
                 args.sharpen_strength,
             )
+        except ChartError as exc:
+            failed = True
+            record = {
+                "protocol_version": 1,
+                "stage": "chart-enhance",
+                "status": "error",
+                "input": str(path.resolve()),
+                "error": str(exc),
+            }
+            if exc.error_code:
+                record["error_code"] = exc.error_code
+                record["error_detail"] = exc.detail
+            print(f"{path.name}: {exc}", file=sys.stderr)
         except (ValueError, OSError, RuntimeError) as exc:
             failed = True
             record = {
