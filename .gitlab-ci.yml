@@ -1,4 +1,6 @@
 workflow:
+  auto_cancel:
+    on_new_commit: interruptible
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
     - if: '$CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS'
@@ -8,6 +10,9 @@ workflow:
         S360_PURPOSE: baseline
         S360_CHECK_KEY: "$S360_BASELINE_KEY"
     - if: '$CI_COMMIT_BRANCH'
+
+default:
+  interruptible: true
 
 variables:
   npm_config_registry: "https://nopkg.aiursoft.com/npm/"
@@ -22,6 +27,7 @@ stages:
 
 .deploy_template:
   stage: deploy
+  interruptible: false
   timeout: 6 hours
   variables:
     PLATFORMS: "linux/amd64,linux/arm64"
