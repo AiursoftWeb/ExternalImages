@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from api import Options, Settings, create_app, offload
+from scan import ProcessingError
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -133,6 +134,48 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.client.post("/process/upload", content=b"a" * 70000, headers={"Content-Type": "multipart/form-data; boundary=x"}).status_code, 413)
         self.assert_clean()
         self.assertEqual(list(self.settings.output_dir.iterdir()), [])
+
+    def test_manual_corners_required_returns_422_and_internal_error_returns_500(self):
+        def weak_corners(path, outdir, args):
+            (outdir / "partial.png").write_bytes(b"ephemeral")
+            raise ProcessingError(
+                "Fixed pipeline failed: Needs manual corners: weak chart evidence; diagnostic: /tmp/secret/diagnostic.json",
+                error_code="manual_corners_required",
+                detail="Needs manual corners: weak chart evidence",
+                stage="chart-enhance",
+            )
+
+        with patch("api.process", side_effect=weak_corners):
+            for response in (
+                self.path_request(),
+                self.client.post("/process/upload", files={"image": ("weak.png", png(), "image/png")}),
+                self.client.post(
+                    "/process/upload",
+                    files={"image": ("weak.png", png(), "image/png")},
+                    data={"response_type": "image"},
+                ),
+            ):
+                self.assertEqual(response.status_code, 422, response.text)
+                self.assertEqual(
+                    response.json(),
+                    {"detail": "Needs manual corners: weak chart evidence", "code": "manual_corners_required"},
+                )
+                self.assertNotIn("/tmp/secret", response.text)
+        self.assertEqual(list(self.settings.output_dir.iterdir()), [])
+        self.assert_clean()
+
+        for error in (
+            OSError("disk full"),
+            RuntimeError("model load crash"),
+            ProcessingError("Fixed pipeline failed: model crash", error_code="unexpected_stage_crash"),
+        ):
+            with patch("api.process", side_effect=error):
+                response = self.path_request()
+            self.assertEqual(response.status_code, 500, response.text)
+            self.assertEqual(response.json(), {"detail": "Image processing or storage failed"})
+            self.assertEqual(list(self.settings.output_dir.iterdir()), [])
+        self.assertEqual(self.path_request().status_code, 200)
+        self.assert_clean()
 
     def test_failure_recovery_and_download_containment(self):
         def fail(path, outdir, args):

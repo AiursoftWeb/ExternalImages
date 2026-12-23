@@ -22,6 +22,14 @@ STAGES = (
 )
 
 
+class StageError(ValueError):
+    def __init__(self, message, *, error_code=None, error_detail=None, stage=None):
+        super().__init__(message)
+        self.error_code = error_code
+        self.error_detail = error_detail
+        self.stage = stage
+
+
 def write_manifest(path, report):
     temporary = path.with_suffix(".tmp")
     temporary.write_text(
@@ -71,7 +79,19 @@ def validate_record(text, stage, source, destination, code):
     if record.get("stage") != stage or record.get("input") != str(source.resolve()):
         raise ValueError("阶段或输入路径与当前任务不匹配")
     if code != 0 or record.get("status") != "ok":
-        raise ValueError(record.get("error", f"阶段失败，退出码 {code}"))
+        structured = record.get("status") == "error"
+        error_code = record.get("error_code") if structured else None
+        if not isinstance(error_code, str) or not error_code:
+            error_code = None
+        error_detail = record.get("error_detail") if structured else None
+        if not isinstance(error_detail, str) or not error_detail:
+            error_detail = None
+        raise StageError(
+            record.get("error", f"阶段失败，退出码 {code}"),
+            error_code=error_code,
+            error_detail=error_detail,
+            stage=stage,
+        )
     output = record.get("output")
     if not isinstance(output, str) or not Path(output).is_absolute():
         raise ValueError("阶段输出必须为绝对文件路径")
@@ -251,8 +271,15 @@ def _execute(
                     detail = str(exc)
                     if err.is_file():
                         detail += "\n" + err.read_text(encoding="utf-8", errors="replace")[-8000:]
-                    result.update(status="error", error=detail)
-                    item.update(status="error", error=detail)
+                    failure = {"status": "error", "error": detail}
+                    if isinstance(exc, StageError):
+                        if exc.error_code is not None:
+                            failure["error_code"] = exc.error_code
+                            item["error_stage"] = stage
+                        if exc.error_detail is not None:
+                            failure["error_detail"] = exc.error_detail
+                    result.update(failure)
+                    item.update(failure)
 
                     break
             else:

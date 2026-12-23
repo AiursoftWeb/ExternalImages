@@ -36,7 +36,7 @@ limit.
 ## HTTP contract
 
 - `GET /health` → `{"status":"ok"}`. Lightweight liveness only; model is checked
-  during processing. An unreadable or empty model file prevents the container from starting. Inference failures log details and return 500.
+  during processing. An unreadable or empty model file prevents the container from starting. Unrectifiable inputs (such as weak/missing chart corners) return 422 with `{"detail":"...","code":"manual_corners_required"}`; disk/model/unexpected failures log details and return 500.
 - `POST /process`: JSON `{"input_path":"plot.png"}` plus optional legacy options.
   Relative paths are rooted at `INPUT_DIR`; absolute paths must remain inside it.
 - `POST /process/upload`: multipart file field **image**, optional
@@ -110,8 +110,8 @@ Existing environment names/defaults remain: `INPUT_DIR=/data/input`,
 CPU stages honor `OPENCV_THREADS`; Docker additionally bounds BLAS/OMP/MKL threads.
 `MODEL_WEIGHTS` overrides the default mount path `/app/models/default.h5`. No weight download or training occurs.
 
-Over file/body/pixel limits → 413; invalid parameters/images/unsafe paths → 422;
-missing input/result → 404; saturated service → 503 with `Retry-After: 1`.
+Over file/body/pixel limits → 413; invalid parameters/images/unsafe paths or unrectifiable chart corners → 422;
+missing input/result → 404; saturated service → 503 with `Retry-After: 1`; internal/model/storage failures → 500.
 Only regular files inside INPUT_DIR can be opened, using no-follow directory
 handles. UUID result directories isolate requests; uploads are bounded before
 parsing and held in memory. Capacity is held until background CPU work AND stage

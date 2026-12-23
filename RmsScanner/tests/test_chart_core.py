@@ -103,14 +103,36 @@ def test_no_overwrite_and_bad_input(tmp_path):
         load_image(p)
 
 
-def test_blank_requires_manual(tmp_path):
+def test_blank_requires_manual(tmp_path, monkeypatch, capsys):
+    from chart_enhance import cli as chart_cli
+
     a = np.full((300, 400, 3), 250, np.uint8)
     assert detect(a)[0] is None
     p = tmp_path / "blank.png"
     Image.fromarray(a).save(p)
-    with pytest.raises(ChartError):
+    with pytest.raises(ChartError) as exc_info:
         process(p, tmp_path)
+    assert exc_info.value.error_code == "manual_corners_required"
+    assert exc_info.value.detail == "No supported chart quadrilateral"
     assert not list(tmp_path.glob("*/final.png"))
+
+    monkeypatch.setattr("sys.argv", ["chart-enhance", "process", str(p), "--output", str(tmp_path / "cli-out"), "--json"])
+    with pytest.raises(SystemExit) as exit_info:
+        chart_cli.main()
+    assert exit_info.value.code == 1
+    record = json.loads(capsys.readouterr().out.strip())
+    assert record["status"] == "error"
+    assert record["error_code"] == "manual_corners_required"
+    assert record["error_detail"] == "No supported chart quadrilateral"
+
+    monkeypatch.setattr(chart_cli, "process", lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("unexpected crash")))
+    with pytest.raises(SystemExit) as crash_exit:
+        chart_cli.main()
+    assert crash_exit.value.code == 1
+    crash_record = json.loads(capsys.readouterr().out.strip())
+    assert crash_record["status"] == "error"
+    assert "error_code" not in crash_record
+
     r = process(p, tmp_path, [[40, 40], [350, 40], [350, 250], [40, 250]])
     assert r["status"] == "ok"
 

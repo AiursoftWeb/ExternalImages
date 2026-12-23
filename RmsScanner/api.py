@@ -24,7 +24,7 @@ from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.formparsers import MultiPartParser
 
-from scan import process
+from scan import ProcessingError, process
 
 logger = logging.getLogger(__name__)
 FORM_OVERHEAD = 64 * 1024
@@ -240,6 +240,12 @@ def _run_job(settings, options, request_id, input_path=None, upload=None):
         success = True
         events.emit("job", "ok", output=result["output_path"], started=started)
         return result
+    except ProcessingError as exc:
+        if exc.is_unprocessable_input:
+            events.emit("job", "fail", reason=exc.detail, started=started)
+            raise
+        events.emit("job", "fail", reason=exc, started=started)
+        raise HTTPException(500, "Image processing or storage failed") from None
     except HTTPException as exc:
         events.emit("validation", "fail", reason=exc.detail, started=started)
         events.emit("job", "fail", reason=exc.detail, started=started)
@@ -293,6 +299,12 @@ def create_app(settings=None):
 
     app = FastAPI(title="CPU chart scanner", lifespan=lifespan)
     app.add_middleware(AdmissionMiddleware, settings=settings)
+
+    @app.exception_handler(ProcessingError)
+    async def handle_processing_error(_request: Request, exc: ProcessingError):
+        if exc.is_unprocessable_input:
+            return JSONResponse({"detail": exc.detail, "code": exc.error_code}, status_code=422)
+        return JSONResponse({"detail": "Image processing or storage failed"}, status_code=500)
 
     @app.get("/health")
     async def health():
