@@ -1,4 +1,4 @@
-FROM node:24-alpine AS web-build
+FROM --platform=$BUILDPLATFORM hub.aiursoft.com/node:24-alpine AS web-build
 
 ARG NPM_REGISTRY=https://registry.npmjs.org/
 WORKDIR /web
