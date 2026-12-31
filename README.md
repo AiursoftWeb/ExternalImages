@@ -140,4 +140,11 @@ We're also interested in your feedback on the future of this project. You can su
 
 ## License
 
-This repository does not currently declare a collection-wide license in a root LICENSE file. Individual bundled projects and image layers retain their own upstream licenses and notices; inspect the selected component before redistribution. Do not assume one license applies to every image in this collection.
+This repository is a multi-component collection and does not apply a single license across every directory. See [`LICENSE.md`](LICENSE.md) for the full licensing notice and MIT text.
+
+| Scope | License | Notes |
+|---|---|---|
+| Aiursoft-authored Dockerfiles, build scripts, and first-party services | **MIT License** | Copyright (c) 2026 Aiursoft (see [`LICENSE.md`](LICENSE.md)) |
+| `Shepherd140Fixed/` | **MIT License** | Copyright (c) 2017 Martin Honermeyer (see [`Shepherd140Fixed/LICENSE`](Shepherd140Fixed/LICENSE)) |
+| `RmsScanner/` | **Excluded from MIT** | Governed strictly by [`RmsScanner/SOURCE-NOTICES.md`](RmsScanner/SOURCE-NOTICES.md); no redistribution authorization is granted |
+| Container base image layers & installed packages | Respective upstream licenses | Retain their own upstream licenses and notices |
